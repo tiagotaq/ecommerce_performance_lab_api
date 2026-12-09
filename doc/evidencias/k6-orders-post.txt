@@ -1,0 +1,45 @@
+
+         /\      Grafana   /‾‾/  
+    /\  /  \     |\  __   /  /   
+   /  \/    \    | |/ /  /   ‾‾\ 
+  /          \   |   (  |  (‾)  |
+ / __________ \  |_|\_\  \_____/ 
+
+
+     execution: local
+        script: /tmp/k6ev/orders-post.js
+        output: -
+
+     scenarios: (100.00%) 1 scenario, 15 max VUs, 45s max duration (incl. graceful stop):
+              * default: 150 iterations shared among 15 VUs (maxDuration: 15s, gracefulStop: 30s)
+
+
+
+  █ TOTAL RESULTS 
+
+    checks_total.......: 150    257.892366/s
+    checks_succeeded...: 0.66%  1 out of 150
+    checks_failed......: 99.33% 149 out of 150
+
+    ✗ status 201
+      ↳  0% — ✓ 1 / ✗ 149
+
+    HTTP
+    http_req_duration..............: avg=45.15ms min=1.27ms  med=51.02ms max=55.77ms  p(90)=51.85ms p(95)=51.98ms 
+      { expected_response:true }...: avg=16.38ms min=1.27ms  med=6.59ms  max=55.77ms  p(90)=37.48ms p(95)=40.29ms 
+    http_req_failed................: 82.77% 149 out of 180
+    http_reqs......................: 180    309.470839/s
+
+    EXECUTION
+    iteration_duration.............: avg=56.46ms min=49.46ms med=51.32ms max=117.46ms p(90)=56.23ms p(95)=102.35ms
+    iterations.....................: 150    257.892366/s
+
+    NETWORK
+    data_received..................: 61 kB  105 kB/s
+    data_sent......................: 47 kB  81 kB/s
+
+
+
+
+running (00.6s), 00/15 VUs, 150 complete and 0 interrupted iterations
+default ✓ [ 100% ] 15 VUs  00.6s/15s  150/150 shared iters

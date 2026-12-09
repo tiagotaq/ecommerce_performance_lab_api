@@ -1,5 +1,5 @@
 const request=require('supertest');
-const {app,seed,db}=require('../src/app');
+const {app,seed,db}=require('../../src/app');
 let token;
 beforeAll(async()=>{await seed();const r=await request(app).post('/auth/login').send({email:'admin@ecommerce.local',password:'123456'});token=r.body.token;});
 describe('fluxos principais',()=>{

@@ -1,1 +1,7 @@
 node_modules
+#.env    
+.DS_Store
+src/.DS_Store
+# --- Mantendo a pasta results sendo enviada ao repositório remoto, para validação da execução dos testes que foram feitos. ----- #
+# results/*
+# !results/.gitkeep

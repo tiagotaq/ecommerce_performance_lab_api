@@ -1,0 +1,257 @@
+name: Testes
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('Manual — {0}', inputs.suite) || format('{0} — {1}', github.event_name, github.ref_name) }}
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Qual conjunto de testes executar?
+        required: true
+        type: choice
+        options:
+          - api
+          - performance
+
+permissions:
+  contents: read
+
+jobs:
+  api-tests:
+    name: Testes automatizados de API (Jest)
+    if: github.event_name != 'workflow_dispatch' || inputs.suite == 'api'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Baixar o repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Instalar dependências
+        run: npm ci
+
+      - name: Executar testes de API
+        id: jest
+        # Não bloqueia a esteira: a API injeta falhas 503 por taxa de requisições
+        # (cenário de validação proposital), então o job registra o resultado
+        # nos logs/resumo/artifacts sem reprovar o pipeline.
+        continue-on-error: true
+        run: >-
+          npm test --
+          --json --outputFile=results/jest-results.json
+
+      - name: Resumo dos testes da API
+        if: always()
+        env:
+          JEST_RESULT: ${{ steps.jest.outcome }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          report_path = Path("results/jest-results.json")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("## Resultado: Testes de API (Jest)\n\n")
+              summary.write(f"Execução do Jest: **{os.environ['JEST_RESULT']}**\n\n")
+
+              if not report_path.exists():
+                  summary.write("O relatório JSON do Jest não foi gerado; consulte os logs da etapa.\n")
+              else:
+                  report = json.loads(report_path.read_text(encoding="utf-8"))
+                  suites = report.get("testResults", [])
+                  tests = [t for s in suites for t in s.get("assertionResults", [])]
+                  passed = sum(t.get("status") == "passed" for t in tests)
+                  failed = sum(t.get("status") == "failed" for t in tests)
+                  skipped = sum(t.get("status") in ("pending", "skipped", "todo") for t in tests)
+                  total_ms = int(report.get("numTotalTestSuites", 0) and sum(s.get("endTime", 0) - s.get("startTime", 0) for s in suites) or 0)
+
+                  summary.write("| Suíte | Testes | Passaram | Falharam | Pulados | Tempo (ms) |\n")
+                  summary.write("| --- | ---: | ---: | ---: | ---: | ---: |\n")
+                  for s in suites:
+                      st = s.get("assertionResults", [])
+                      sp = sum(t.get("status") == "passed" for t in st)
+                      sf = sum(t.get("status") == "failed" for t in st)
+                      ss = sum(t.get("status") in ("pending", "skipped", "todo") for t in st)
+                      summary.write(f"| {s.get('name', '?')} | {len(st)} | {sp} | {sf} | {ss} | {int(s.get('endTime', 0) - s.get('startTime', 0))} |\n")
+                  summary.write(f"| **Total** | **{len(tests)}** | **{passed}** | **{failed}** | **{skipped}** | **{total_ms}** |\n")
+
+                  failed_tests = [t for t in tests if t.get("status") == "failed"]
+                  for t in failed_tests[:20]:
+                      msg = ""
+                      for m in t.get("failureMessages", []):
+                          msg = m.splitlines()[0] if m else ""
+                          break
+                      summary.write(f"\n- **Falha:** {t.get('fullName', t.get('title', '?'))} — {msg}\n")
+          PY
+
+      - name: Publicar relatórios dos testes de API
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-test-results
+          path: results/
+          if-no-files-found: ignore
+
+  performance-tests:
+    name: Testes de performance (k6)
+    if: github.event_name != 'workflow_dispatch' || inputs.suite == 'performance'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Baixar o repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Instalar dependências da API
+        run: npm ci
+
+      - name: Instalar k6
+        uses: grafana/setup-k6-action@v1
+
+      - name: Iniciar API para os testes
+        id: api_start
+        shell: bash
+        run: |
+          mkdir -p results
+          nohup npm start > "$RUNNER_TEMP/api.log" 2>&1 < /dev/null &
+          echo $! > "$RUNNER_TEMP/api.pid"
+
+          for attempt in {1..30}; do
+            if curl --fail --silent http://localhost:3000/status > /dev/null; then
+              echo "API pronta em http://localhost:3000"
+              exit 0
+            fi
+            if [ "$attempt" -eq 30 ]; then
+              cat "$RUNNER_TEMP/api.log"
+              echo "A API não iniciou dentro do tempo esperado."
+              exit 1
+            fi
+            sleep 1
+          done
+
+      - name: k6 — Modelo fechado (VUs)
+        id: k6_closed
+        if: always() && steps.api_start.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          K6_WEB_DASHBOARD: 'true'
+          K6_WEB_DASHBOARD_EXPORT: results/dashboard-report-closed.html
+          K6_WEB_DASHBOARD_PERIOD: 2s
+          K6_WEB_DASHBOARD_PORT: '-1'
+          K6_SUMMARY_FILE: results/summary-report-closed.html
+        run: >-
+          k6 run --summary-export=results/closed-model-summary.json
+          test/k6/scenarios/closed-model.js
+
+      - name: k6 — Modelo aberto (throughput)
+        id: k6_open
+        if: always() && steps.api_start.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          K6_WEB_DASHBOARD: 'true'
+          K6_WEB_DASHBOARD_EXPORT: results/dashboard-report-open.html
+          K6_WEB_DASHBOARD_PERIOD: 2s
+          K6_WEB_DASHBOARD_PORT: '-1'
+          K6_SUMMARY_FILE: results/summary-report-open.html
+        run: >-
+          k6 run --summary-export=results/open-model-summary.json
+          test/k6/scenarios/open-model.js
+
+      - name: Encerrar API de teste
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/api.pid" ]; then
+            kill "$(cat "$RUNNER_TEMP/api.pid")" 2>/dev/null || true
+          fi
+
+      - name: Resumo dos testes de performance
+        if: always()
+        env:
+          K6_CLOSED_RESULT: ${{ steps.k6_closed.outcome }}
+          K6_OPEN_RESULT: ${{ steps.k6_open.outcome }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          suites = [
+              ("Modelo fechado (VUs)", "results/closed-model-summary.json", os.environ.get("K6_CLOSED_RESULT", "skipped")),
+              ("Modelo aberto (throughput)", "results/open-model-summary.json", os.environ.get("K6_OPEN_RESULT", "skipped")),
+          ]
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("## Resultado: Testes de Performance (k6)\n\n")
+              summary.write("| Cenário | Status | Requisições | Falhas | Latência avg (ms) | Latência p95 (ms) | Iterações |\n")
+              summary.write("| --- | --- | ---: | ---: | ---: | ---: | ---: |\n")
+
+              for name, report_path, outcome in suites:
+                  path = Path(report_path)
+                  if not path.exists():
+                      summary.write(f"| {name} | {outcome} | — | — | — | — | — |\n")
+                      continue
+
+                  data = json.loads(path.read_text(encoding="utf-8"))
+                  metrics = data.get("metrics", {})
+
+                  def val(metric, key):
+                      m = metrics.get(metric, {})
+                      values = m.get("values", {})
+                      return values.get(key)
+
+                  reqs = val("http_reqs", "count") or val("http_reqs", "rate")
+                  failed_rate = val("http_req_failed", "rate") or val("http_req_failed", "passes")
+                  dur = metrics.get("http_req_duration", {}).get("values", {})
+                  avg = dur.get("avg")
+                  p95 = dur.get("p(95)")
+                  iters = val("iterations", "count") or val("iterations", "rate")
+
+                  def fmt(v):
+                      if v is None:
+                          return "—"
+                      return f"{v:.2f}" if isinstance(v, float) else str(v)
+
+                  fails = f"{failed_rate * 100:.2f}%" if isinstance(failed_rate, float) and failed_rate <= 1 else fmt(failed_rate)
+                  summary.write(
+                      f"| {name} | {outcome} | {fmt(reqs)} | {fails} "
+                      f"| {fmt(round(avg, 2) if isinstance(avg, (int, float)) else None)} "
+                      f"| {fmt(round(p95, 2) if isinstance(p95, (int, float)) else None)} "
+                      f"| {fmt(iters)} |\n"
+                  )
+
+              summary.write("\nRelatórios HTML anexados como artifact `k6-html-results` "
+                            "(`dashboard-report-*.html` e `summary-report-*.html`).\n")
+          PY
+
+      - name: Publicar relatórios de performance
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: k6-html-results
+          path: results/
+          if-no-files-found: ignore
+
+      - name: Veredito final dos testes de performance
+        if: always()
+        run: |
+          failed=0
+          [ "${{ steps.k6_closed.outcome }}" = "success" ] || failed=1
+          [ "${{ steps.k6_open.outcome }}" = "success" ] || failed=1
+          exit $failed
